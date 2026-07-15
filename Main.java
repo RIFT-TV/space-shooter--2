@@ -2,326 +2,339 @@ package application;
 
 import javafx.animation.AnimationTimer;
 import javafx.application.Application;
-import javafx.geometry.Rectangle2D;
 import javafx.scene.Scene;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.input.KeyCode;
-import javafx.scene.layout.Pane;
+import javafx.scene.layout.StackPane;
 import javafx.scene.paint.Color;
 import javafx.scene.text.Font;
+import javafx.scene.text.FontWeight;
 import javafx.stage.Stage;
- 
+
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
-import java.util.Set;
- 
-/**
- * Simple Space Shooter game in JavaFX.
- *
- * Controls:
- *   Left / Right / A / D  - move
- *   Space                 - shoot
- *
- * Enemies stay put in a grid instead of drifting down, and there's no
- * lives/game-over system — once a wave is cleared, the next wave spawns
- * automatically (and gets a bit bigger every couple of waves).
- *
- * To run (requires a JavaFX SDK, since JavaFX is no longer bundled with the JDK
- * from Java 11 onward):
- *   javac --module-path /path/to/javafx-sdk/lib --add-modules javafx.controls SpaceShooter.java
- *   java  --module-path /path/to/javafx-sdk/lib --add-modules javafx.controls SpaceShooter
- */
+import java.util.stream.Collectors;
+
 public class Main extends Application {
- 
-    private static final int WIDTH = 480;
-    private static final int HEIGHT = 700;
- 
-    private final Set<KeyCode> keysDown = new HashSet<>();
- 
-    private Player player;
-    private final List<Bullet> bullets = new ArrayList<>();
-    private final List<Enemy> enemies = new ArrayList<>();
-    private final List<Particle> particles = new ArrayList<>();
- 
-    private final Random random = new Random();
- 
-    private int score;
-    private int wave;
-    private double shootCooldown;
- 
-    private GraphicsContext gc;
+
+   
+    static final int W = 600, H = 700;
+
+  
+    private boolean gameRunning = false;
+    private boolean gameOver    = false;
+    private int score = 0;
+    private int lives = 3;
+    private int wave  = 1;
+
+   
+    private double playerX = W / 2.0 - 20;
+    private final double playerY = H - 80;
+    private final double PLAYER_W = 40, PLAYER_H = 30;
+    private boolean moveLeft = false, moveRight = false;
+
+   
+    private final List<double[]> playerBullets = new ArrayList<>();
+    private final List<double[]> enemyBullets  = new ArrayList<>();
+    private long lastShot        = 0;
+    private long lastEnemyShot   = 0;
+    private boolean spacePressed = false;
+
+    private final List<double[]> enemies = new ArrayList<>();
+    private double enemyDirX  = 1;       
+    private double enemySpeed = 40;      
+
+
+    private final List<double[]> particles = new ArrayList<>();
+
+    private final Random rng = new Random();
+    private long lastUpdate  = 0;
+
  
     @Override
     public void start(Stage stage) {
-        Pane root = new Pane();
-        Canvas canvas = new Canvas(WIDTH, HEIGHT);
-        gc = canvas.getGraphicsContext2D();
-        root.getChildren().add(canvas);
- 
-        Scene scene = new Scene(root, WIDTH, HEIGHT);
-        scene.setOnKeyPressed(e -> keysDown.add(e.getCode()));
-        scene.setOnKeyReleased(e -> keysDown.remove(e.getCode()));
- 
-        stage.setTitle("JavaFX Space Shooter");
+        Canvas canvas = new Canvas(W, H);
+        GraphicsContext gc = canvas.getGraphicsContext2D();
+
+        Scene scene = new Scene(new StackPane(canvas), W, H);
+        scene.setFill(Color.BLACK);
+
+     
+        scene.setOnKeyPressed(e -> {
+            if (e.getCode() == KeyCode.LEFT)  moveLeft  = true;
+            if (e.getCode() == KeyCode.RIGHT) moveRight = true;
+            if (e.getCode() == KeyCode.SPACE) {
+                spacePressed = true;
+                if (!gameRunning && !gameOver) startGame();   
+                if (gameOver)                  resetGame();   
+            }
+        });
+        scene.setOnKeyReleased(e -> {
+            if (e.getCode() == KeyCode.LEFT)  moveLeft  = false;
+            if (e.getCode() == KeyCode.RIGHT) moveRight = false;
+            if (e.getCode() == KeyCode.SPACE) spacePressed = false;
+        });
+
+        spawnEnemies();
+
+       
+        new AnimationTimer() {
+            @Override public void handle(long now) {
+                if (lastUpdate == 0) { lastUpdate = now; return; }
+                double dt = (now - lastUpdate) / 1_000_000_000.0; // seconds
+                lastUpdate = now;
+                if (gameRunning) update(now, dt);
+                render(gc, now);
+            }
+        }.start();
+
+        stage.setTitle("Space Shooter");
         stage.setScene(scene);
         stage.setResizable(false);
         stage.show();
- 
-        resetGame();
- 
-        AnimationTimer timer = new AnimationTimer() {
-            private long lastTime = -1;
- 
-            @Override
-            public void handle(long now) {
-                if (lastTime < 0) {
-                    lastTime = now;
-                    return;
-                }
-                double dt = (now - lastTime) / 1_000_000_000.0;
-                lastTime = now;
-                // Clamp dt in case of hiccups/breakpoints
-                if (dt > 0.05) dt = 0.05;
- 
-                update(dt);
-                render();
-            }
-        };
-        timer.start();
+        canvas.requestFocus();
     }
+
  
+    private void startGame() { gameRunning = true; }
+
     private void resetGame() {
-        player = new Player(WIDTH / 2.0 - 20, HEIGHT - 80);
-        bullets.clear();
+        score = 0; lives = 3; wave = 1;
+        playerX   = W / 2.0 - 20;
+        moveLeft  = false; moveRight = false;
+        playerBullets.clear(); enemyBullets.clear(); particles.clear();
         enemies.clear();
-        particles.clear();
-        score = 0;
-        wave = 0;
-        shootCooldown = 0;
-        spawnWave();
+        enemyDirX = 1; enemySpeed = 40;
+        spawnEnemies();
+        gameOver    = false;
+        gameRunning = true;
     }
- 
-    private void update(double dt) {
-        handleInput(dt);
- 
-        // Update bullets
-        Iterator<Bullet> bulletIt = bullets.iterator();
-        while (bulletIt.hasNext()) {
-            Bullet b = bulletIt.next();
-            b.y -= b.speed * dt;
-            if (b.y < -20) bulletIt.remove();
+
+    
+    private void spawnEnemies() {
+        enemies.clear();
+        int cols = 10, rows = 4;
+        double startX = 40, startY = 60, gapX = 52, gapY = 46;
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+                enemies.add(new double[]{ startX + c * gapX, startY + r * gapY, 1 });
+    }
+
+    private void update(long now, double dt) {
+
+    
+        double pSpeed = 300;
+        if (moveLeft)  playerX -= pSpeed * dt;
+        if (moveRight) playerX += pSpeed * dt;
+        playerX = Math.max(0, Math.min(W - PLAYER_W, playerX));
+
+     
+        long SHOOT_COOLDOWN = 250_000_000L; // 250 ms
+        if (spacePressed && now - lastShot > SHOOT_COOLDOWN) {
+            playerBullets.add(new double[]{ playerX + PLAYER_W / 2 - 2, playerY });
+            lastShot = now;
         }
- 
-        // Enemies hold their position (no downward movement). Once they're
-        // all destroyed, bring in a fresh wave.
-        if (enemies.isEmpty()) {
-            spawnWave();
-        }
- 
-        // Bullet vs enemy collisions
-        for (Bullet b : bullets) {
-            Iterator<Enemy> it = enemies.iterator();
-            while (it.hasNext()) {
-                Enemy en = it.next();
-                if (b.bounds().intersects(en.bounds())) {
-                    it.remove();
-                    b.y = -9999; // mark for removal
+
+     
+        Iterator<double[]> bIter = playerBullets.iterator();
+        while (bIter.hasNext()) {
+            double[] b = bIter.next();
+            b[1] -= 520 * dt;
+            if (b[1] < 0) { bIter.remove(); continue; }
+
+            boolean hit = false;
+            for (double[] e : enemies) {
+                if (e[2] == 0) continue;
+                if (b[0] > e[0] - 4 && b[0] < e[0] + 30
+                 && b[1] > e[1] - 4 && b[1] < e[1] + 25) {
+                    e[2] = 0;                                   
                     score += 10;
-                    spawnExplosion(en.x + en.size / 2, en.y + en.size / 2);
+                    spawnExplosion(e[0] + 12, e[1] + 12, Color.ORANGE);
+                    hit = true;
                     break;
                 }
             }
+            if (hit) bIter.remove();
         }
-        bullets.removeIf(b -> b.y < -1000);
- 
-        // Update particles (explosion effects)
-        Iterator<Particle> pIt = particles.iterator();
-        while (pIt.hasNext()) {
-            Particle p = pIt.next();
-            p.x += p.vx * dt;
-            p.y += p.vy * dt;
-            p.life -= dt;
-            if (p.life <= 0) pIt.remove();
+
+     
+        double minX = Double.MAX_VALUE, maxX = -Double.MAX_VALUE;
+        for (double[] e : enemies) {
+            if (e[2] == 0) continue;
+            minX = Math.min(minX, e[0]);
+            maxX = Math.max(maxX, e[0]);
         }
-    }
- 
-    private void handleInput(double dt) {
-        double moveSpeed = 260;
-        if (keysDown.contains(KeyCode.LEFT) || keysDown.contains(KeyCode.A)) {
-            player.x -= moveSpeed * dt;
+
+        boolean dropDown = false;
+        if (maxX != -Double.MAX_VALUE) {
+            if (maxX + 30 >= W - 10 && enemyDirX > 0) { dropDown = true; enemyDirX = -1; }
+            if (minX       <=     10 && enemyDirX < 0) { dropDown = true; enemyDirX =  1; }
         }
-        if (keysDown.contains(KeyCode.RIGHT) || keysDown.contains(KeyCode.D)) {
-            player.x += moveSpeed * dt;
-        }
-        if (keysDown.contains(KeyCode.UP) || keysDown.contains(KeyCode.W)) {
-            player.y -= moveSpeed * dt;
-        }
-        if (keysDown.contains(KeyCode.DOWN) || keysDown.contains(KeyCode.S)) {
-            player.y += moveSpeed * dt;
-        }
-        player.x = clamp(player.x, 0, WIDTH - player.width);
-        player.y = clamp(player.y, 0, HEIGHT - player.height);
- 
-        shootCooldown -= dt;
-        if (keysDown.contains(KeyCode.SPACE) && shootCooldown <= 0) {
-            bullets.add(new Bullet(player.x + player.width / 2 - 3, player.y - 10));
-            shootCooldown = 0.22;
-        }
-    }
- 
-    /**
-     * Lays out a fresh grid of stationary enemies. Each wave adds one extra
-     * row so the game gradually gets busier.
-     */
-    private void spawnWave() {
-        wave++;
-        int cols = 6;
-        int rows = Math.min(6, 2 + wave / 2);
-        double size = 34;
-        double gapX = 14, gapY = 16;
-        double totalWidth = cols * size + (cols - 1) * gapX;
-        double startX = (WIDTH - totalWidth) / 2.0;
-        double startY = 50;
- 
-        for (int r = 0; r < rows; r++) {
-            for (int c = 0; c < cols; c++) {
-                double x = startX + c * (size + gapX);
-                double y = startY + r * (size + gapY);
-                enemies.add(new Enemy(x, y, size));
+
+        for (double[] e : enemies) {
+            if (e[2] == 0) continue;
+            e[0] += enemyDirX * enemySpeed * dt;
+            if (dropDown) e[1] += 22;
+            if (e[1] + 25 >= playerY) {          
+                triggerGameOver();
+                return;
             }
         }
+
+        
+        long alive = enemies.stream().filter(e -> e[2] == 1).count();
+        if (alive == 0) {
+            wave++;
+            enemySpeed += 18;
+            spawnEnemies();
+        }
+
+      
+        long ENEMY_SHOOT_INTERVAL = Math.max(400_000_000L, 1_500_000_000L - wave * 100_000_000L);
+        if (now - lastEnemyShot > ENEMY_SHOOT_INTERVAL) {
+            List<double[]> aliveList = enemies.stream()
+                .filter(e -> e[2] == 1).collect(Collectors.toList());
+            if (!aliveList.isEmpty()) {
+                double[] shooter = aliveList.get(rng.nextInt(aliveList.size()));
+                enemyBullets.add(new double[]{ shooter[0] + 12, shooter[1] + 25 });
+                lastEnemyShot = now;
+            }
+        }
+
+     
+        Iterator<double[]> ebIter = enemyBullets.iterator();
+        while (ebIter.hasNext()) {
+            double[] b = ebIter.next();
+            b[1] += 300 * dt;
+            if (b[1] > H) { ebIter.remove(); continue; }
+     
+            if (b[0] > playerX && b[0] < playerX + PLAYER_W
+             && b[1] > playerY && b[1] < playerY + PLAYER_H) {
+                ebIter.remove();
+                lives--;
+                spawnExplosion(playerX + PLAYER_W / 2, playerY + PLAYER_H / 2, Color.CYAN);
+                if (lives <= 0) { triggerGameOver(); return; }
+            }
+        }
+
+     
+        particles.removeIf(p -> {
+            p[0] += p[2] * dt; p[1] += p[3] * dt; p[4] -= dt * 2;
+            return p[4] <= 0;
+        });
     }
- 
-    private void spawnExplosion(double cx, double cy) {
-        int count = 14;
-        for (int i = 0; i < count; i++) {
-            double angle = random.nextDouble() * Math.PI * 2;
-            double speed = 60 + random.nextDouble() * 120;
-            Particle p = new Particle(
-                    cx, cy,
-                    Math.cos(angle) * speed,
-                    Math.sin(angle) * speed,
-                    0.5 + random.nextDouble() * 0.3
-            );
-            particles.add(p);
+
+    private void triggerGameOver() {
+        spawnExplosion(playerX + PLAYER_W / 2, playerY + PLAYER_H / 2, Color.WHITE);
+        gameOver = true; gameRunning = false;
+    }
+
+    private void spawnExplosion(double x, double y, Color c) {
+        for (int i = 0; i < 20; i++) {
+            double a = rng.nextDouble() * Math.PI * 2;
+            double s = 50 + rng.nextDouble() * 160;
+            particles.add(new double[]{
+                x, y, Math.cos(a) * s, Math.sin(a) * s,
+                1.0, c.getRed(), c.getGreen(), c.getBlue()
+            });
         }
     }
- 
-    private void render() {
-        // Background
-        gc.setFill(Color.rgb(8, 8, 20));
-        gc.fillRect(0, 0, WIDTH, HEIGHT);
- 
-        // Player
-        drawPlayer();
- 
-        // Bullets
-        gc.setFill(Color.YELLOW);
-        for (Bullet b : bullets) {
-            gc.fillRect(b.x, b.y, b.width, b.height);
-        }
- 
-        // Enemies
-        gc.setFill(Color.CRIMSON);
-        for (Enemy en : enemies) {
-            gc.fillOval(en.x, en.y, en.size, en.size);
-            gc.setFill(Color.rgb(255, 120, 120));
-            gc.fillOval(en.x + en.size * 0.25, en.y + en.size * 0.25, en.size * 0.3, en.size * 0.3);
-            gc.setFill(Color.CRIMSON);
-        }
- 
-        // Particles
-        for (Particle p : particles) {
-            double alpha = Math.max(0, p.life / p.maxLife);
-            gc.setFill(Color.rgb(255, 200, 60, alpha));
-            gc.fillOval(p.x, p.y, 4, 4);
-        }
- 
-        // HUD
+
+    
+    private void render(GraphicsContext gc, long now) {
+
+      
+        gc.setFill(Color.rgb(5, 5, 20));
+        gc.fillRect(0, 0, W, H);
+
+      
         gc.setFill(Color.WHITE);
-        gc.setFont(Font.font(18));
-        gc.fillText("Score: " + score, 12, 24);
-        gc.fillText("Wave: " + wave, WIDTH - 90, 24);
-    }
- 
-    private void drawPlayer() {
-        double x = player.x, y = player.y, w = player.width, h = player.height;
-        gc.setFill(Color.DEEPSKYBLUE);
-        // Triangle-ish ship
-        double[] xs = {x + w / 2, x, x + w};
-        double[] ys = {y, y + h, y + h};
-        gc.fillPolygon(xs, ys, 3);
-        gc.setFill(Color.LIGHTBLUE);
-        gc.fillRect(x + w / 2 - 3, y + h - 12, 6, 12);
-    }
- 
-    private double clamp(double v, double min, double max) {
-        return Math.max(min, Math.min(max, v));
-    }
- 
-    // ---- Simple entity classes ----
- 
-    private static class Player {
-        double x, y;
-        final double width = 40, height = 36;
- 
-        Player(double x, double y) {
-            this.x = x;
-            this.y = y;
+        for (int i = 0; i < 80; i++) {
+            double sx = (i * 137 + 50) % W;
+            double sy = (i * 97  + 30) % H;
+            gc.fillOval(sx, sy, i % 3 == 0 ? 2 : 1, i % 3 == 0 ? 2 : 1);
         }
- 
-        Rectangle2D bounds() {
-            return new Rectangle2D(x + 6, y + 6, width - 12, height - 12);
+
+     
+        if (!gameRunning && !gameOver) {
+            gc.setFill(Color.CYAN);
+            gc.setFont(Font.font("Courier New", FontWeight.BOLD, 36));
+            gc.fillText("SPACE SHOOTER", W / 2.0 - 145, H / 2.0 - 70);
+            gc.setFill(Color.WHITE);
+            gc.setFont(Font.font("Courier New", 18));
+            gc.fillText("← → Arrow Keys  —  Move",  W / 2.0 - 105, H / 2.0 + 10);
+            gc.fillText("SPACE           —  Shoot",  W / 2.0 - 105, H / 2.0 + 38);
+            gc.setFill(Color.YELLOW);
+            gc.fillText("Press SPACE to start",       W / 2.0 - 100, H / 2.0 + 90);
+            return;
+        }
+
+     
+        for (double[] e : enemies) {
+            if (e[2] == 0) continue;
+            double x = e[0], y = e[1];
+            gc.setFill(Color.rgb(180, 60, 220));
+            gc.fillRect(x + 5, y,      20, 10);
+            gc.fillRect(x,     y + 10, 30, 10);
+            gc.fillRect(x + 8, y + 20, 14,  5);
+            gc.setFill(Color.YELLOW);
+            gc.fillOval(x + 7,  y + 3, 5, 5);
+            gc.fillOval(x + 18, y + 3, 5, 5);
+        }
+
+       
+        if (!gameOver || lives > 0) {
+            gc.setFill(Color.CYAN);
+            gc.fillRect(playerX + 15, playerY,      10, 10);
+            gc.fillRect(playerX + 5,  playerY + 10, 30, 10);
+            gc.fillRect(playerX,      playerY + 20, 40, 10);
+            gc.setFill(Color.rgb(0, 180, 220));
+            gc.fillRect(playerX - 10, playerY + 15, 15, 10); 
+            gc.fillRect(playerX + 35, playerY + 15, 15, 10); 
+            gc.setFill(Color.WHITE);
+            gc.fillOval(playerX + 17, playerY + 2, 6, 6);    
+        }
+
+        
+        gc.setFill(Color.YELLOW);
+        for (double[] b : playerBullets) gc.fillRect(b[0], b[1], 4, 14);
+
+      
+        gc.setFill(Color.RED);
+        for (double[] b : enemyBullets)  gc.fillRect(b[0], b[1], 4, 14);
+
+      
+        for (double[] p : particles) {
+            double alpha = Math.max(0, p[4]);
+            gc.setFill(Color.color(p[5], p[6], p[7], alpha));
+            gc.fillOval(p[0] - 3, p[1] - 3, 6, 6);
+        }
+
+     
+        gc.setFill(Color.WHITE);
+        gc.setFont(Font.font("Courier New", FontWeight.BOLD, 16));
+        gc.fillText("SCORE: " + score,    10,      25);
+        gc.fillText("WAVE:  " + wave,     10,      46);
+        gc.fillText("LIVES: " + lives,    W - 120, 25);
+
+      
+        if (gameOver) {
+            gc.setFill(Color.color(0, 0, 0, 0.65));
+            gc.fillRect(0, 0, W, H);
+            gc.setFill(Color.RED);
+            gc.setFont(Font.font("Courier New", FontWeight.BOLD, 42));
+            gc.fillText("GAME OVER", W / 2.0 - 120, H / 2.0 - 30);
+            gc.setFill(Color.WHITE);
+            gc.setFont(Font.font("Courier New", 20));
+            gc.fillText("Score : " + score, W / 2.0 - 70, H / 2.0 + 20);
+            gc.fillText("Wave  : " + wave,  W / 2.0 - 70, H / 2.0 + 48);
+            gc.setFill(Color.YELLOW);
+            gc.fillText("Press SPACE to retry", W / 2.0 - 115, H / 2.0 + 90);
         }
     }
- 
-    private static class Bullet {
-        double x, y;
-        final double width = 6, height = 14;
-        final double speed = 480;
- 
-        Bullet(double x, double y) {
-            this.x = x;
-            this.y = y;
-        }
- 
-        Rectangle2D bounds() {
-            return new Rectangle2D(x, y, width, height);
-        }
-    }
- 
-    private static class Enemy {
-        double x, y, size;
- 
-        Enemy(double x, double y, double size) {
-            this.x = x;
-            this.y = y;
-            this.size = size;
-        }
- 
-        Rectangle2D bounds() {
-            return new Rectangle2D(x, y, size, size);
-        }
-    }
- 
-    private static class Particle {
-        double x, y, vx, vy, life, maxLife;
- 
-        Particle(double x, double y, double vx, double vy, double life) {
-            this.x = x;
-            this.y = y;
-            this.vx = vx;
-            this.vy = vy;
-            this.life = life;
-            this.maxLife = life;
-        }
-    }
- 
-    public static void main(String[] args) {
-        launch(args);
-    }
+
+    public static void main(String[] args) { launch(args); }
 }
